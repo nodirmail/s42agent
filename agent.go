@@ -26,7 +26,7 @@ import (
 )
 
 var (
-	AppVersion = "v1.0.9"
+	AppVersion = "v1.0.10"
 	GitHubRepo = "nodirmail/s42agent"
 )
 
