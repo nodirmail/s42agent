@@ -94,7 +94,7 @@ GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o agent .
 
 ## ⚙️ Configuration
 
-Create a `config.json` file in the application directory (or copy from `config.example.json`):
+Configuration is stored in `config.json` (created automatically on first run with `0600` permissions, or copied from `config.example.json`):
 
 ```json
 {
@@ -104,11 +104,25 @@ Create a `config.json` file in the application directory (or copy from `config.e
 }
 ```
 
+### API Key Protection
+
+For security, passing an API key via `-key` in CLI arguments is **disabled** (it exposes secrets in process lists and shell history). Instead, `s42agent` supports:
+
+* **Hidden Interactive Prompt & AES-256-GCM Encryption** — on first run (or with `-set-key` / `/key`), the API key is read with hidden terminal input. You can either keep it in RAM only for the session or save it encrypted (`enc:v1:...` using PBKDF2-HMAC-SHA256 + AES-256-GCM) in `config.json` protected by your master password.
+* **Non-interactive / Automation** — pass via `AI_API_KEY`, `-key-file /path/to/key` (with `0600` permissions), `-key-stdin`, or `AI_MASTER_PASSWORD` to unlock an encrypted `config.json`.
+
 ### CLI Flags & Environment Variables
 
 ```bash
-# Launch with custom API endpoint and model
+# Launch with custom API endpoint and model (prompts securely for API key if needed)
 ./agent -url "http://127.0.0.1:1234/v1" -model "qwen2.5-coder-7b-instruct"
+
+# Set or rotate API key (hidden input + optional master-password encryption)
+./agent -set-key
+
+# Non-interactive key sources (without exposing secret in CLI args)
+./agent -key-file ~/.secrets/api.key -p "Check disk usage"
+cat ~/.secrets/api.key | ./agent -key-stdin -p "Check disk usage"
 
 # Specify context limit manually (e.g. 32k, 64k, 131072) - saved to config
 ./agent -c 32k
@@ -129,7 +143,7 @@ Create a `config.json` file in the application directory (or copy from `config.e
 ./agent -clean
 ```
 
-Environment variables supported: `AI_API_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_CONTEXT_LIMIT`, `AI_LANGUAGE`.
+Environment variables supported: `AI_API_URL`, `AI_API_KEY`, `AI_MASTER_PASSWORD`, `AI_MODEL`, `AI_CONTEXT_LIMIT`, `AI_LANGUAGE`.
 
 ---
 
@@ -153,6 +167,7 @@ Environment variables supported: `AI_API_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_CON
 | `/update` | Check for updates on GitHub and self-update |
 | `/version` | Display current application version |
 | `/model` | View available models or switch model (`/model <number|name>`) |
+| `/key [status\|clear]` | Set/change API key (hidden input + encryption), check status, or clear |
 | `/tokens` | Display token usage and context window percentage |
 | `/compact` | Manually compress older tool results in context |
 | `/clear` / `/reset` | Clear conversation history and start fresh |

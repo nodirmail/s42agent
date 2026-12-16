@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -156,6 +158,89 @@ func TestSaveAndLoadConfigWithContextAndLanguage(t *testing.T) {
 	}
 	if loaded.Language != "ru" {
 		t.Errorf("Language mismatch: got %s, want ru", loaded.Language)
+	}
+	if loaded.Key != "" || loaded.StoredKey != "" {
+		t.Errorf("expected runtime Key not to be saved, got Key=%q StoredKey=%q", loaded.Key, loaded.StoredKey)
+	}
+
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile error: %v", err)
+	}
+	if strings.Contains(string(raw), "sk-test-key") {
+		t.Errorf("plaintext runtime Key leaked into saved config.json: %s", string(raw))
+	}
+}
+
+func TestSaveConfigRefusesPlaintextStoredKey(t *testing.T) {
+	tempDir := t.TempDir()
+	cfgPath := filepath.Join(tempDir, "config.json")
+
+	cfg := Config{
+		URL:       "http://localhost:1234/v1",
+		StoredKey: "sk-plaintext-leak",
+		Model:     "test-model",
+	}
+
+	if err := saveConfigToFile(cfgPath, cfg); err == nil {
+		t.Fatalf("expected saveConfigToFile to reject plaintext StoredKey, but got nil error")
+	}
+}
+
+func TestSaveAndLoadConfigWithEncryptedKeyAndPermissions(t *testing.T) {
+	tempDir := t.TempDir()
+	cfgPath := filepath.Join(tempDir, "config.json")
+
+	const plainKey = "sk-live-supersecret-987654"
+	const masterPass = "strong-master-pass"
+
+	enc, err := encryptAPIKey(plainKey, masterPass)
+	if err != nil {
+		t.Fatalf("encryptAPIKey error: %v", err)
+	}
+
+	cfg := Config{
+		URL:       "https://api.example.com/v1",
+		Key:       plainKey,
+		StoredKey: enc,
+		Model:     "gpt-4o",
+	}
+
+	if err := saveConfigToFile(cfgPath, cfg); err != nil {
+		t.Fatalf("saveConfigToFile error: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(cfgPath)
+		if err != nil {
+			t.Fatalf("Stat error: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Errorf("config.json permissions = %04o, want 0600", perm)
+		}
+	}
+
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile error: %v", err)
+	}
+	if strings.Contains(string(raw), plainKey) {
+		t.Errorf("plaintext API key found in config.json")
+	}
+
+	loaded, err := loadConfigFromFile(cfgPath)
+	if err != nil {
+		t.Fatalf("loadConfigFromFile error: %v", err)
+	}
+	if !isEncryptedKey(loaded.StoredKey) {
+		t.Fatalf("loaded StoredKey is not encrypted: %q", loaded.StoredKey)
+	}
+	dec, err := decryptAPIKey(loaded.StoredKey, masterPass)
+	if err != nil {
+		t.Fatalf("decryptAPIKey error: %v", err)
+	}
+	if dec != plainKey {
+		t.Errorf("decrypted key = %q, want %q", dec, plainKey)
 	}
 }
 

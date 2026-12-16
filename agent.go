@@ -43,48 +43,52 @@ type ImageURL struct {
 }
 
 type Message struct {
-	Role       string      `json:"role"`
-	Content    interface{} `json:"content"` // *string, string, []ContentPart или nil
-	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
-	ToolCallID string      `json:"tool_call_id,omitempty"`
-	Name       string      `json:"name,omitempty"`
+	Role             string      `json:"role"`
+	Content          interface{} `json:"content"` // *string, string, []ContentPart или nil
+	ReasoningContent string      `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall  `json:"tool_calls,omitempty"`
+	ToolCallID       string      `json:"tool_call_id,omitempty"`
+	Name             string      `json:"name,omitempty"`
 }
 
 func (m *Message) GetText() string {
-	if m.Content == nil {
-		return ""
-	}
-	switch v := m.Content.(type) {
-	case string:
-		return v
-	case *string:
-		if v != nil {
-			return *v
-		}
-		return ""
-	case []ContentPart:
-		var sb strings.Builder
-		for _, p := range v {
-			if p.Type == "text" {
-				sb.WriteString(p.Text)
+	var txt string
+	if m.Content != nil {
+		switch v := m.Content.(type) {
+		case string:
+			txt = v
+		case *string:
+			if v != nil {
+				txt = *v
 			}
-		}
-		return sb.String()
-	case []interface{}:
-		var sb strings.Builder
-		for _, item := range v {
-			if itemMap, ok := item.(map[string]interface{}); ok {
-				if itemMap["type"] == "text" {
-					if text, ok := itemMap["text"].(string); ok {
-						sb.WriteString(text)
+		case []ContentPart:
+			var sb strings.Builder
+			for _, p := range v {
+				if p.Type == "text" {
+					sb.WriteString(p.Text)
+				}
+			}
+			txt = sb.String()
+		case []interface{}:
+			var sb strings.Builder
+			for _, item := range v {
+				if itemMap, ok := item.(map[string]interface{}); ok {
+					if itemMap["type"] == "text" {
+						if text, ok := itemMap["text"].(string); ok {
+							sb.WriteString(text)
+						}
 					}
 				}
 			}
+			txt = sb.String()
+		default:
+			txt = fmt.Sprintf("%v", v)
 		}
-		return sb.String()
-	default:
-		return fmt.Sprintf("%v", v)
 	}
+	if strings.TrimSpace(txt) == "" && strings.TrimSpace(m.ReasoningContent) != "" {
+		return strings.TrimSpace(m.ReasoningContent)
+	}
+	return txt
 }
 
 func (m *Message) HasImages() bool {
@@ -137,9 +141,10 @@ type FunctionDefinition struct {
 }
 
 type ChatCompletionRequest struct {
-	Model    string           `json:"model"`
-	Messages []Message        `json:"messages"`
-	Tools    []ToolDefinition `json:"tools,omitempty"`
+	Model     string           `json:"model"`
+	Messages  []Message        `json:"messages"`
+	Tools     []ToolDefinition `json:"tools,omitempty"`
+	MaxTokens int              `json:"max_tokens,omitempty"`
 }
 
 type ChatCompletionResponse struct {
@@ -157,7 +162,9 @@ type Usage struct {
 
 type Config struct {
 	URL          string `json:"url"`
-	Key          string `json:"key"`
+	Key          string `json:"-"`                  // Runtime plaintext API key in RAM ONLY (never serialized)
+	StoredKey    string `json:"key"`                // Persisted in config.json: "" or "enc:v1:..." (or legacy plaintext on read)
+	KeyMode      string `json:"key_mode,omitempty"` // "" (default/encrypted/keyless) or "prompt" (RAM-only, ask each run)
 	Model        string `json:"model"`
 	ContextLimit int    `json:"context_limit,omitempty"`
 	Language     string `json:"language,omitempty"`
@@ -226,6 +233,255 @@ func readLineWithPromptExitOnError(prompt string) string {
 		os.Exit(1)
 	}
 	return val
+}
+
+func readSecretWithPrompt(prompt string) (string, error) {
+	fd := int(os.Stdin.Fd())
+	if term.IsTerminal(fd) {
+		if prompt != "" {
+			fmt.Print(prompt)
+		}
+		b, err := term.ReadPassword(fd)
+		fmt.Println()
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	}
+	if prompt != "" {
+		fmt.Print(prompt)
+	}
+	text, err := reader.ReadString('\n')
+	if err != nil && text == "" {
+		return "", err
+	}
+	return strings.TrimRight(text, "\r\n"), nil
+}
+
+func readSecretWithPromptExitOnError(prompt string) string {
+	val, err := readSecretWithPrompt(prompt)
+	if err != nil {
+		if err == io.EOF {
+			fmt.Println("\nВыход.")
+			os.Exit(0)
+		}
+		fmt.Printf("\n[ОШИБКА] Ошибка ввода: %v\n", err)
+		os.Exit(1)
+	}
+	return val
+}
+
+// askYesNoPrompt prompts the user without honoring -A (autoApprove),
+// so security-sensitive key storage decisions always require explicit input.
+func askYesNoPrompt(prompt string, defaultYes bool) bool {
+	val, err := readLineWithPrompt(prompt)
+	if err != nil {
+		if err == io.EOF {
+			fmt.Println("\nВыход.")
+			os.Exit(0)
+		}
+		return defaultYes
+	}
+	ans := strings.ToLower(strings.TrimSpace(val))
+	if ans == "" {
+		return defaultYes
+	}
+	switch ans {
+	case "y", "yes", "д", "да":
+		return true
+	case "n", "no", "н", "нет":
+		return false
+	default:
+		return defaultYes
+	}
+}
+
+func promptMasterPasswordAndEncrypt(apiKey string) (string, error) {
+	for {
+		p1 := readSecretWithPromptExitOnError("Придумайте мастер-пароль для шифрования ключа (скрытый ввод): ")
+		if p1 == "" {
+			fmt.Println("\033[33m[Предупреждение]\033[0m Мастер-пароль не может быть пустым. Попробуйте снова.")
+			continue
+		}
+		p2 := readSecretWithPromptExitOnError("Повторите мастер-пароль (скрытый ввод): ")
+		if p1 != p2 {
+			fmt.Println("\033[33m[Предупреждение]\033[0m Пароли не совпадают. Попробуйте снова.")
+			continue
+		}
+		enc, err := encryptAPIKey(apiKey, p1)
+		if err != nil {
+			fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось зашифровать ключ: %v\n", err)
+			return "", err
+		}
+		return enc, nil
+	}
+}
+
+func promptAndConfigureKey(cfg *Config, cfgPath string, saveNow bool) {
+	hadKey := cfg.Key != "" || cfg.StoredKey != "" || cfg.KeyMode != ""
+	newKey := strings.TrimSpace(readSecretWithPromptExitOnError("Введите API Key (скрытый ввод, Enter — без ключа): "))
+	if newKey == "" {
+		cfg.Key = ""
+		cfg.StoredKey = ""
+		cfg.KeyMode = ""
+		if saveNow && cfgPath != "" {
+			if err := saveConfigToFile(cfgPath, *cfg); err != nil {
+				fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось сохранить конфигурацию: %v\n", err)
+			}
+		}
+		if hadKey {
+			fmt.Println("\033[36m[Ключ]\033[0m API Key очищен (работа без ключа).")
+		}
+		return
+	}
+
+	cfg.Key = newKey
+	if askYesNoPrompt("Сохранить API Key на диск в зашифрованном виде? [y/N]: ", false) {
+		enc, err := promptMasterPasswordAndEncrypt(cfg.Key)
+		if err != nil {
+			cfg.StoredKey = ""
+			cfg.KeyMode = "prompt"
+			fmt.Println("\033[33m[Предупреждение]\033[0m Ключ оставлен только в оперативной памяти.")
+			return
+		}
+		cfg.StoredKey = enc
+		cfg.KeyMode = ""
+		if saveNow && cfgPath != "" {
+			if err := saveConfigToFile(cfgPath, *cfg); err != nil {
+				fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось сохранить конфигурацию: %v\n", err)
+				return
+			}
+			fmt.Println("\033[1;32m[Ключ]\033[0m API Key зашифрован (AES-256-GCM) и сохранён в config.json (права 0600).")
+		} else {
+			fmt.Println("\033[1;32m[Ключ]\033[0m API Key зашифрован (AES-256-GCM) и будет сохранён в config.json (права 0600).")
+		}
+	} else {
+		cfg.StoredKey = ""
+		cfg.KeyMode = "prompt"
+		if saveNow && cfgPath != "" {
+			if err := saveConfigToFile(cfgPath, *cfg); err != nil {
+				fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось обновить конфигурацию: %v\n", err)
+			}
+		}
+		fmt.Println("\033[36m[Ключ]\033[0m API Key загружен только в оперативную память (на диск не сохранён).")
+	}
+}
+
+func resolveAPIKey(cfg *Config, cfgPath string, configFound, firstRun, urlChanged, isBatchMode, setKeyRequested bool, keyFile string, keyStdin, listModelsRequested bool) {
+	// 1. Явные runtime-источники (только в памяти, StoredKey не изменяется)
+	if strings.TrimSpace(keyFile) != "" {
+		data, err := os.ReadFile(strings.TrimSpace(keyFile))
+		if err != nil {
+			fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось прочитать файл ключа '%s': %v\n", keyFile, err)
+			os.Exit(1)
+		}
+		cfg.Key = strings.TrimSpace(string(data))
+	} else if keyStdin {
+		line, err := reader.ReadString('\n')
+		if err != nil && line == "" {
+			fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось прочитать API Key из stdin: %v\n", err)
+			os.Exit(1)
+		}
+		cfg.Key = strings.TrimSpace(line)
+	} else if envKey := strings.TrimSpace(os.Getenv("AI_API_KEY")); envKey != "" {
+		cfg.Key = envKey
+	}
+
+	// 2. Явный запрос смены/настройки ключа через -set-key
+	if setKeyRequested {
+		if isBatchMode {
+			fmt.Println("\033[31m[ОШИБКА]\033[0m Флаг -set-key требует интерактивного режима.")
+			os.Exit(1)
+		}
+		promptAndConfigureKey(cfg, cfgPath, configFound)
+		return
+	}
+
+	// 3. Если ключ уже передан через runtime-источник
+	if cfg.Key != "" {
+		if cfg.StoredKey != "" && !isEncryptedKey(cfg.StoredKey) {
+			fmt.Println("\033[33m[Безопасность]\033[0m В config.json обнаружен старый незашифрованный ключ — он будет игнорирован и очищен при сохранении.")
+			cfg.StoredKey = ""
+		}
+		return
+	}
+
+	// 4. Зашифрованный ключ в config.json
+	if isEncryptedKey(cfg.StoredKey) {
+		if envMaster := os.Getenv("AI_MASTER_PASSWORD"); envMaster != "" {
+			plain, err := decryptAPIKey(cfg.StoredKey, envMaster)
+			if err == nil {
+				cfg.Key = plain
+				return
+			}
+			if isBatchMode {
+				fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось расшифровать API Key с помощью AI_MASTER_PASSWORD: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Println("\033[33m[Предупреждение]\033[0m AI_MASTER_PASSWORD не подошёл, введите мастер-пароль вручную.")
+		}
+
+		if isBatchMode {
+			fmt.Println("\033[31m[ОШИБКА]\033[0m API Key в config.json зашифрован. В пакетном режиме используйте AI_API_KEY, -key-file, -key-stdin или AI_MASTER_PASSWORD.")
+			os.Exit(1)
+		}
+
+		const maxAttempts = 3
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			master := readSecretWithPromptExitOnError("Введите мастер-пароль для расшифровки API Key (скрытый ввод): ")
+			plain, err := decryptAPIKey(cfg.StoredKey, master)
+			if err == nil {
+				cfg.Key = plain
+				fmt.Println("\033[1;32m[Ключ]\033[0m API Key расшифрован в память.")
+				return
+			}
+			fmt.Printf("\033[31m[ОШИБКА]\033[0m Неверный мастер-пароль (попытка %d/%d).\n", attempt, maxAttempts)
+		}
+		fmt.Println("\033[31m[ОШИБКА]\033[0m Превышено число попыток. Для сброса запустите с флагом -set-key или очистите поле \"key\" в config.json.")
+		os.Exit(1)
+	}
+
+	// 5. Legacy незашифрованный ключ в config.json
+	if strings.TrimSpace(cfg.StoredKey) != "" {
+		cfg.Key = strings.TrimSpace(cfg.StoredKey)
+		cfg.StoredKey = ""
+		fmt.Println("\033[33m[Безопасность]\033[0m В config.json обнаружен API Key в открытом виде!")
+		if !isBatchMode {
+			if askYesNoPrompt("Зашифровать этот ключ мастер-паролем и перезаписать config.json? [Y/n]: ", true) {
+				enc, err := promptMasterPasswordAndEncrypt(cfg.Key)
+				if err == nil {
+					cfg.StoredKey = enc
+					cfg.KeyMode = ""
+					if err := saveConfigToFile(cfgPath, *cfg); err != nil {
+						fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось сохранить config.json: %v\n", err)
+					} else {
+						fmt.Println("\033[1;32m[Ключ]\033[0m API Key зашифрован и сохранён в config.json (права 0600).")
+					}
+					return
+				}
+			}
+			cfg.KeyMode = "prompt"
+			if err := saveConfigToFile(cfgPath, *cfg); err != nil {
+				fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось обновить config.json: %v\n", err)
+			} else {
+				fmt.Println("\033[36m[Безопасность]\033[0m Открытый ключ удалён из config.json; ключ останется только в памяти на текущую сессию.")
+			}
+		}
+		return
+	}
+
+	// 6. Ключа на диске нет
+	if isBatchMode {
+		return
+	}
+	if cfg.KeyMode == "prompt" && !firstRun && !urlChanged {
+		k := readSecretWithPromptExitOnError("Введите API Key (скрытый ввод, Enter — без ключа; для сохранения используйте -set-key или /key): ")
+		cfg.Key = strings.TrimSpace(k)
+		return
+	}
+	if firstRun || urlChanged || listModelsRequested {
+		promptAndConfigureKey(cfg, cfgPath, false)
+	}
 }
 
 var inputHistory []string
@@ -2016,6 +2272,31 @@ var (
 	sessionMDFile   = "session.md"
 )
 
+type BatchStats struct {
+	StartTime        time.Time `json:"start_time"`
+	EndTime          time.Time `json:"end_time"`
+	DurationMs       int64     `json:"duration_ms"`
+	PromptTokens     int       `json:"prompt_tokens"`
+	CompletionTokens int       `json:"completion_tokens"`
+	TotalTokens      int       `json:"total_tokens"`
+	StepsCount       int       `json:"steps_count"`
+	ToolCallsCount   int       `json:"tool_calls_count"`
+	ExitReason       string    `json:"exit_reason"` // "completed", "max_steps_exceeded", "api_error", "interrupted"
+	ErrorMessage     string    `json:"error_message,omitempty"`
+}
+
+func saveStats(filePath string, stats BatchStats) {
+	if strings.TrimSpace(filePath) == "" {
+		return
+	}
+	data, err := json.MarshalIndent(stats, "", "  ")
+	if err != nil {
+		fmt.Printf("[ОШИБКА] Не удалось закодировать файл статистики: %v\n", err)
+		return
+	}
+	_ = os.WriteFile(filePath, data, 0644)
+}
+
 func initSessionPaths() {
 	if exePath, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exePath)
@@ -2493,11 +2774,19 @@ func saveConfigToFile(path string, cfg Config) error {
 	saveCfg := cfg
 	saveCfg.URL = strings.TrimSuffix(saveCfg.URL, "/chat/completions")
 	saveCfg.URL = strings.TrimRight(saveCfg.URL, "/")
+	saveCfg.StoredKey = strings.TrimSpace(saveCfg.StoredKey)
+	if saveCfg.StoredKey != "" && !isEncryptedKey(saveCfg.StoredKey) {
+		return fmt.Errorf("отказ в сохранении незашифрованного API Key в файл конфигурации")
+	}
 	data, err := json.MarshalIndent(saveCfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0644)
+	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+		return err
+	}
+	_ = os.Chmod(path, 0600)
+	return nil
 }
 
 func pruneContext(messages []Message, contextLimit int, currentTokens int, force bool) ([]Message, bool) {
@@ -2768,6 +3057,7 @@ func handleSlashCommand(input string, cfg *Config, cfgPath string, messages *[]M
 		fmt.Println("  \033[1m/version\033[0m        - Показать текущую версию программы")
 		fmt.Println("  \033[1m/clear, /reset\033[0m  - Очистить историю диалога и начать заново")
 		fmt.Println("  \033[1m/model\033[0m          - Показать список моделей или сменить (/model <имя|номер>)")
+		fmt.Println("  \033[1m/key [status|clear]\033[0m - Задать/сменить API Key (скрытый ввод + шифрование), статус или очистка")
 		fmt.Println("  \033[1m/compact\033[0m        - Вручную сжать старые вызовы инструментов в контексте")
 		fmt.Println("  \033[1m/tokens, /stats\033[0m - Показать статистику использования контекста и токенов")
 		fmt.Println("  \033[1m/exit, /quit\033[0m    - Выход из программы (или Ctrl+C на пустой строке)")
@@ -2896,6 +3186,33 @@ func handleSlashCommand(input string, cfg *Config, cfgPath string, messages *[]M
 		}
 		return true
 
+	case "/key":
+		if len(parts) > 1 && strings.EqualFold(parts[1], "status") {
+			storageDesc := "не задан"
+			if isEncryptedKey(cfg.StoredKey) {
+				storageDesc = "зашифрован в config.json (AES-256-GCM)"
+			} else if cfg.Key != "" {
+				storageDesc = "только в оперативной памяти"
+			} else if cfg.KeyMode == "prompt" {
+				storageDesc = "запрос при каждом запуске (в памяти)"
+			}
+			fmt.Printf("\n\033[1;36m[Ключ]\033[0m Текущий ключ: %s | Хранение: %s\n", maskAPIKey(cfg.Key), storageDesc)
+			return true
+		}
+		if len(parts) > 1 && strings.EqualFold(parts[1], "clear") {
+			cfg.Key = ""
+			cfg.StoredKey = ""
+			cfg.KeyMode = ""
+			if err := saveConfigToFile(cfgPath, *cfg); err != nil {
+				fmt.Printf("\n\033[31m[ОШИБКА]\033[0m Не удалось сохранить конфигурацию: %v\n", err)
+			} else {
+				fmt.Println("\n\033[1;32m[Ключ]\033[0m API Key удалён из памяти и config.json.")
+			}
+			return true
+		}
+		promptAndConfigureKey(cfg, cfgPath, true)
+		return true
+
 	case "/compact":
 		limit := resolveContextLimit(cfg)
 		*messages, _ = pruneContext(*messages, limit, lastUsage.TotalTokens, true)
@@ -2938,6 +3255,15 @@ func main() {
 
 	for i := 1; i < len(os.Args); i++ {
 		arg := os.Args[i]
+		if arg == "-key" || arg == "--key" || strings.HasPrefix(arg, "-key=") || strings.HasPrefix(arg, "--key=") {
+			fmt.Println("\033[31m[Безопасность]\033[0m Передача API Key через аргумент командной строки (-key) отключена, так как он виден в списке процессов и истории оболочки.")
+			fmt.Println("Используйте один из безопасных способов:")
+			fmt.Println("  1) Интерактивный скрытый ввод при запуске или с флагом -set-key")
+			fmt.Println("  2) Переменная окружения AI_API_KEY (или AI_MASTER_PASSWORD для расшифровки config.json)")
+			fmt.Println("  3) Файл с ключом: -key-file /path/to/key (права 0600)")
+			fmt.Println("  4) Поток ввода:   -key-stdin")
+			os.Exit(1)
+		}
 		if arg == "-models" || arg == "--models" {
 			listModelsRequested = true
 			continue
@@ -2964,9 +3290,11 @@ func main() {
 	}
 
 	urlFlag := flag.String("url", "", "API URL (например, http://localhost:8080/v1)")
-	keyFlag := flag.String("key", "", "API Key")
 	modelFlag := flag.String("model", "", "Model name")
 	configFlag := flag.String("config", "config.json", "Config file name")
+	keyFileFlag := flag.String("key-file", "", "Путь к файлу с API Key (для неинтерактивного запуска)")
+	keyStdinFlag := flag.Bool("key-stdin", false, "Прочитать API Key из stdin (первая строка)")
+	setKeyFlag := flag.Bool("set-key", false, "Задать или сменить API Key (скрытый ввод и шифрование мастер-паролем)")
 	contextFlag := flag.String("c", "", "Размер контекстного окна (например, 32k, 64k, 131072)")
 	limitFlag := flag.String("context-limit", "", "Размер контекстного окна (например, 32k, 64k, 131072)")
 	langFlag := flag.String("l", "", "Приоритетный язык ответов (код языка, например: ru, en)")
@@ -2975,6 +3303,12 @@ func main() {
 	cleanFlag := flag.Bool("clean", false, "Начать новую чистую сессию, игнорируя сохраненную")
 	versionFlag := flag.Bool("version", false, "Показать версию программы")
 	updateFlag := flag.Bool("update", false, "Проверить и установить последнее обновление с GitHub")
+	promptFlag := flag.String("p", "", "Выполнить разовый запрос в пакетном режиме (non-interactive) и завершить работу")
+	promptLongFlag := flag.String("prompt", "", "Выполнить разовый запрос в пакетном режиме (non-interactive) и завершить работу")
+	promptFileFlag := flag.String("prompt-file", "", "Прочитать текст запроса из файла и выполнить в пакетном режиме")
+	maxStepsFlag := flag.Int("max-steps", 0, "Максимальное количество шагов вызова инструментов (0 = без ограничений)")
+	statsOutFlag := flag.String("stats-out", "", "Путь к JSON-файлу для сохранения статистики сессии (метрик)")
+	sessionDirFlag := flag.String("session-dir", "", "Каталог для сохранения файлов session.json и session.md")
 	_ = flag.CommandLine.Parse(sanitizedArgs)
 
 	if *versionFlag {
@@ -3004,18 +3338,42 @@ func main() {
 		os.Exit(0)
 	}
 
+	batchPrompt := *promptFlag
+	if batchPrompt == "" {
+		batchPrompt = *promptLongFlag
+	}
+	if batchPrompt == "" && *promptFileFlag != "" {
+		if content, err := os.ReadFile(*promptFileFlag); err == nil {
+			batchPrompt = string(content)
+		} else {
+			fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось прочитать файл промпта '%s': %v\n", *promptFileFlag, err)
+			os.Exit(1)
+		}
+	}
+	isBatchMode := strings.TrimSpace(batchPrompt) != ""
+
 	// Фоновая проверка наличия обновлений
 	var updateNotice string
 	checkDone := make(chan struct{})
-	go func() {
-		defer close(checkDone)
-		rel, err := checkLatestRelease()
-		if err == nil && rel != nil && isNewerVersion(rel.TagName, AppVersion) {
-			updateNotice = fmt.Sprintf("💡 \033[1;33mДоступно обновление %s\033[0m (текущая: %s)! Введите \033[1m/update\033[0m для установки.", rel.TagName, AppVersion)
-		}
-	}()
+	if !isBatchMode {
+		go func() {
+			defer close(checkDone)
+			rel, err := checkLatestRelease()
+			if err == nil && rel != nil && isNewerVersion(rel.TagName, AppVersion) {
+				updateNotice = fmt.Sprintf("💡 \033[1;33mДоступно обновление %s\033[0m (текущая: %s)! Введите \033[1m/update\033[0m для установки.", rel.TagName, AppVersion)
+			}
+		}()
+	} else {
+		close(checkDone)
+	}
 
 	initSessionPaths()
+	if *sessionDirFlag != "" {
+		if err := os.MkdirAll(*sessionDirFlag, 0755); err == nil {
+			sessionJSONFile = filepath.Join(*sessionDirFlag, "session.json")
+			sessionMDFile = filepath.Join(*sessionDirFlag, "session.md")
+		}
+	}
 
 	autoApprove = *autoApproveFlag
 
@@ -3041,9 +3399,6 @@ func main() {
 	if envURL := os.Getenv("AI_API_URL"); envURL != "" && cfg.URL == "" {
 		cfg.URL = envURL
 	}
-	if envKey := os.Getenv("AI_API_KEY"); envKey != "" && cfg.Key == "" {
-		cfg.Key = envKey
-	}
 	if envModel := os.Getenv("AI_MODEL"); envModel != "" && cfg.Model == "" {
 		cfg.Model = envModel
 	}
@@ -3056,12 +3411,16 @@ func main() {
 		cfg.Language = strings.ToLower(strings.TrimSpace(envLang))
 	}
 
+	normalizeBaseURL := func(u string) string {
+		u = strings.TrimSpace(u)
+		u = strings.TrimSuffix(u, "/chat/completions")
+		return strings.TrimRight(u, "/")
+	}
+	urlChanged := *urlFlag != "" && normalizeBaseURL(*urlFlag) != normalizeBaseURL(cfg.URL)
+
 	// Перекрываем флагами
 	if *urlFlag != "" {
 		cfg.URL = *urlFlag
-	}
-	if *keyFlag != "" {
-		cfg.Key = *keyFlag
 	}
 	if *modelFlag != "" {
 		cfg.Model = *modelFlag
@@ -3097,27 +3456,37 @@ func main() {
 		configChanged = true
 	}
 
-	if configChanged && configFound {
-		_ = saveConfigToFile(cfgPath, cfg)
-	}
-
 	cfg.URL = strings.TrimSpace(cfg.URL)
-	cfg.Key = strings.TrimSpace(cfg.Key)
 	cfg.Model = strings.TrimSpace(cfg.Model)
 
 	firstRun := !configFound || cfg.URL == ""
 
-	if listModelsRequested {
-		if cfg.URL == "" {
+	if cfg.URL == "" {
+		if isBatchMode && !listModelsRequested {
+			fmt.Println("\033[31m[ОШИБКА]\033[0m В пакетном режиме необходимо указать API URL (-url или в config.json).")
+			os.Exit(1)
+		}
+		if listModelsRequested {
 			cfg.URL = readLineWithPromptExitOnError("Введите адрес API: ")
-			cfg.URL = strings.TrimSpace(cfg.URL)
+		} else {
+			cfg.URL = readLineWithPromptExitOnError("Введите адрес API (например, http://localhost:1234/v1 или https://api.openai.com/v1): ")
 		}
-		if cfg.URL != "" && !strings.HasPrefix(cfg.URL, "http://") && !strings.HasPrefix(cfg.URL, "https://") {
-			cfg.URL = "http://" + cfg.URL
-		}
-		if cfg.Key == "" && *keyFlag == "" && os.Getenv("AI_API_KEY") == "" {
-			cfg.Key = readLineWithPromptExitOnError("Введите API Key (нажмите Enter, если ключ не требуется): ")
-			cfg.Key = strings.TrimSpace(cfg.Key)
+		cfg.URL = strings.TrimSpace(cfg.URL)
+	}
+	if cfg.URL != "" && !strings.HasPrefix(cfg.URL, "http://") && !strings.HasPrefix(cfg.URL, "https://") {
+		cfg.URL = "http://" + cfg.URL
+	}
+
+	resolveAPIKey(&cfg, cfgPath, configFound, firstRun, urlChanged, isBatchMode, *setKeyFlag, *keyFileFlag, *keyStdinFlag, listModelsRequested)
+	cfg.Key = strings.TrimSpace(cfg.Key)
+
+	if configChanged && configFound {
+		_ = saveConfigToFile(cfgPath, cfg)
+	}
+
+	if listModelsRequested {
+		if (*setKeyFlag || cfg.StoredKey != "" || cfg.KeyMode != "") && cfg.URL != "" {
+			_ = saveConfigToFile(cfgPath, cfg)
 		}
 		fmt.Printf("\nПолучение списка моделей с %s...\n", cfg.URL)
 		models, err := fetchModels(cfg.URL, cfg.Key)
@@ -3139,18 +3508,7 @@ func main() {
 		os.Exit(0)
 	}
 
-	if cfg.URL == "" {
-		cfg.URL = readLineWithPromptExitOnError("Введите адрес API (например, http://localhost:1234/v1 или https://api.openai.com/v1): ")
-		cfg.URL = strings.TrimSpace(cfg.URL)
-	}
-	if cfg.URL != "" && !strings.HasPrefix(cfg.URL, "http://") && !strings.HasPrefix(cfg.URL, "https://") {
-		cfg.URL = "http://" + cfg.URL
-	}
-
-	if firstRun && cfg.Key == "" && *keyFlag == "" && os.Getenv("AI_API_KEY") == "" {
-		cfg.Key = readLineWithPromptExitOnError("Введите API Key (нажмите Enter, если ключ не требуется): ")
-		cfg.Key = strings.TrimSpace(cfg.Key)
-	}
+	// Сохраняем конфигурацию перед выбором модели только если модель уже указана, иначе после выбора модели
 
 	// Если передана цифра/номер модели, преобразуем её в имя модели из списка
 	var modelNum int
@@ -3170,6 +3528,10 @@ func main() {
 	}
 
 	if cfg.Model == "" {
+		if isBatchMode {
+			fmt.Println("\033[31m[ОШИБКА]\033[0m В пакетном режиме необходимо указать Model (-model или в config.json).")
+			os.Exit(1)
+		}
 		fmt.Printf("\nПолучение списка доступных моделей с %s...\n", cfg.URL)
 		models, err := fetchModels(cfg.URL, cfg.Key)
 		if err == nil && len(models) > 0 {
@@ -3245,7 +3607,7 @@ func main() {
 	}
 
 	var messages []Message
-	if !*cleanFlag {
+	if !*cleanFlag && !isBatchMode {
 		loadedMessages, err := loadSession()
 		if err == nil && len(loadedMessages) > 0 {
 			fmt.Printf("\n\033[36m[Сессия]\033[0m Обнаружена сохраненная сессия (%d сообщений).\n", len(loadedMessages))
@@ -3281,24 +3643,37 @@ func main() {
 	}
 
 	var lastUsage Usage
+	batchStartTime := time.Now()
+	var totalPromptTokens, totalCompletionTokens int
+	var totalToolCalls int
+	var totalSteps int
 
 	for {
-		fmt.Println()
-		userInput, err := readUserInput()
-		if err != nil {
-			if err == io.EOF {
-				fmt.Println("Выход.")
-				break
+		var userInput string
+		if isBatchMode {
+			userInput = batchPrompt
+		} else {
+			fmt.Println()
+			var err error
+			userInput, err = readUserInput()
+			if err != nil {
+				if err == io.EOF {
+					fmt.Println("Выход.")
+					break
+				}
+				fmt.Printf("\n\033[31m[ОШИБКА]\033[0m Ошибка ввода: %v\n", err)
+				continue
 			}
-			fmt.Printf("\n\033[31m[ОШИБКА]\033[0m Ошибка ввода: %v\n", err)
-			continue
 		}
 		if userInput == "" {
+			if isBatchMode {
+				break
+			}
 			continue
 		}
 
 		// Обработка слэш-команд (/help, /clear, /model, /compact, /tokens, /exit)
-		if handleSlashCommand(userInput, &cfg, cfgPath, &messages, &lastUsage) {
+		if !isBatchMode && handleSlashCommand(userInput, &cfg, cfgPath, &messages, &lastUsage) {
 			continue
 		}
 
@@ -3311,6 +3686,16 @@ func main() {
 		userContent, err := buildMultimodalMessageContent(userInput)
 		if err != nil {
 			fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось обработать сообщение: %v\n", err)
+			if isBatchMode {
+				saveStats(*statsOutFlag, BatchStats{
+					StartTime:    batchStartTime,
+					EndTime:      time.Now(),
+					DurationMs:   time.Since(batchStartTime).Milliseconds(),
+					ExitReason:   "error",
+					ErrorMessage: err.Error(),
+				})
+				os.Exit(1)
+			}
 			continue
 		}
 
@@ -3345,14 +3730,57 @@ func main() {
 			if err != nil {
 				if errors.Is(err, context.Canceled) || reqCtx.Err() == context.Canceled {
 					fmt.Println("\n\033[33m[Прервано пользователем (Ctrl+C)]\033[0m")
+					if isBatchMode {
+						saveStats(*statsOutFlag, BatchStats{
+							StartTime:        batchStartTime,
+							EndTime:          time.Now(),
+							DurationMs:       time.Since(batchStartTime).Milliseconds(),
+							PromptTokens:     totalPromptTokens,
+							CompletionTokens: totalCompletionTokens,
+							TotalTokens:      totalPromptTokens + totalCompletionTokens,
+							StepsCount:       totalSteps,
+							ToolCallsCount:   totalToolCalls,
+							ExitReason:       "interrupted",
+						})
+						os.Exit(130)
+					}
 					break
 				}
 				fmt.Printf("\033[31m[ОШИБКА]\033[0m Не удалось связаться с API: %v\n", err)
+				if isBatchMode {
+					saveStats(*statsOutFlag, BatchStats{
+						StartTime:        batchStartTime,
+						EndTime:          time.Now(),
+						DurationMs:       time.Since(batchStartTime).Milliseconds(),
+						PromptTokens:     totalPromptTokens,
+						CompletionTokens: totalCompletionTokens,
+						TotalTokens:      totalPromptTokens + totalCompletionTokens,
+						StepsCount:       totalSteps,
+						ToolCallsCount:   totalToolCalls,
+						ExitReason:       "api_error",
+						ErrorMessage:     err.Error(),
+					})
+					os.Exit(1)
+				}
 				break
 			}
 
 			if len(response.Choices) == 0 {
 				fmt.Println("\033[31m[ИИ]\033[0m Не вернул вариантов ответа.")
+				if isBatchMode {
+					saveStats(*statsOutFlag, BatchStats{
+						StartTime:        batchStartTime,
+						EndTime:          time.Now(),
+						DurationMs:       time.Since(batchStartTime).Milliseconds(),
+						PromptTokens:     totalPromptTokens,
+						CompletionTokens: totalCompletionTokens,
+						TotalTokens:      totalPromptTokens + totalCompletionTokens,
+						StepsCount:       totalSteps,
+						ToolCallsCount:   totalToolCalls,
+						ExitReason:       "empty_response",
+					})
+					os.Exit(1)
+				}
 				break
 			}
 
@@ -3363,6 +3791,8 @@ func main() {
 
 			if response.Usage.TotalTokens > 0 {
 				lastUsage = response.Usage
+				totalPromptTokens += response.Usage.PromptTokens
+				totalCompletionTokens += response.Usage.CompletionTokens
 			}
 
 			if lastUsage.TotalTokens > 0 {
@@ -3372,11 +3802,43 @@ func main() {
 
 			// Если модель не запрашивает вызовы инструментов или инструменты отключены, выходим к вводу пользователя
 			if !allowTools || len(assistantMessage.ToolCalls) == 0 {
+				if isBatchMode {
+					saveStats(*statsOutFlag, BatchStats{
+						StartTime:        batchStartTime,
+						EndTime:          time.Now(),
+						DurationMs:       time.Since(batchStartTime).Milliseconds(),
+						PromptTokens:     totalPromptTokens,
+						CompletionTokens: totalCompletionTokens,
+						TotalTokens:      totalPromptTokens + totalCompletionTokens,
+						StepsCount:       totalSteps,
+						ToolCallsCount:   totalToolCalls,
+						ExitReason:       "completed",
+					})
+					os.Exit(0)
+				}
 				break
+			}
+
+			totalSteps++
+			if isBatchMode && *maxStepsFlag > 0 && totalSteps >= *maxStepsFlag {
+				fmt.Printf("\n\033[33m[Лимит]\033[0m Превышен лимит шагов (%d).\n", *maxStepsFlag)
+				saveStats(*statsOutFlag, BatchStats{
+					StartTime:        batchStartTime,
+					EndTime:          time.Now(),
+					DurationMs:       time.Since(batchStartTime).Milliseconds(),
+					PromptTokens:     totalPromptTokens,
+					CompletionTokens: totalCompletionTokens,
+					TotalTokens:      totalPromptTokens + totalCompletionTokens,
+					StepsCount:       totalSteps,
+					ToolCallsCount:   totalToolCalls,
+					ExitReason:       "max_steps_exceeded",
+				})
+				os.Exit(2)
 			}
 
 			// Обработка запрошенных инструментов
 			for _, toolCall := range assistantMessage.ToolCalls {
+				totalToolCalls++
 				var toolResult string
 				var injectedImagePart *ContentPart
 				var injectedImageName string
@@ -3498,6 +3960,21 @@ func main() {
 				saveSession(messages)
 				saveMarkdownLog(messages, cfg.Model, cfg.URL)
 			}
+		}
+
+		if isBatchMode {
+			saveStats(*statsOutFlag, BatchStats{
+				StartTime:        batchStartTime,
+				EndTime:          time.Now(),
+				DurationMs:       time.Since(batchStartTime).Milliseconds(),
+				PromptTokens:     totalPromptTokens,
+				CompletionTokens: totalCompletionTokens,
+				TotalTokens:      totalPromptTokens + totalCompletionTokens,
+				StepsCount:       totalSteps,
+				ToolCallsCount:   totalToolCalls,
+				ExitReason:       "completed",
+			})
+			os.Exit(0)
 		}
 	}
 }

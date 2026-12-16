@@ -53,6 +53,9 @@ try {
 Write-Host "[SA42Agent] Запуск агента..." -ForegroundColor Green
 Set-Location -Path $installDir
 
-# Передаем параметры напрямую в процесс agent.exe (без записи config.json на диск)
-& $exePath -url $apiUrl -key $apiKey -model $aiModel @args
+# Передаем параметры напрямую в процесс agent.exe (без записи config.json и без -key в аргументах)
+if (-not [string]::IsNullOrWhiteSpace($apiKey) -and $apiKey -ne "YOUR_AI_API_KEY_HERE") {
+    $env:AI_API_KEY = $apiKey
+}
+& $exePath -url $apiUrl -model $aiModel @args
 
